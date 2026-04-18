@@ -338,62 +338,8 @@ export const handleVitalSign = async (
     }
   }
 
-  if (!session && !hasIdcard) {
-    try {
-      sqliteRun(sqlite, "DELETE FROM active_sessions WHERE is_temp = 1 OR idcard IS NULL OR idcard = ''");
-    } catch (_error) {
-      sqliteRun(sqlite, "DELETE FROM active_sessions WHERE idcard IS NULL OR idcard = ''");
-    }
-    try {
-      sqliteRun(
-        sqlite,
-        `INSERT INTO active_sessions
-         (idcard, session_start, last_update, is_temp)
-         VALUES (NULL, datetime('now'), datetime('now'), 1)`
-      );
-    } catch (_error) {
-      sqliteRun(
-        sqlite,
-        `INSERT INTO active_sessions
-         (idcard, session_start, last_update, is_temp)
-         VALUES ('', datetime('now'), datetime('now'), 1)`
-      );
-    }
-    if (!session) {
-      try {
-        session = sqliteGet<{
-          id: number;
-          pcucode: string | null;
-          visitno: number | null;
-          idcard: string | null;
-          is_temp: number | null;
-        }>(
-          sqlite,
-          `SELECT id, pcucode, visitno, idcard, is_temp
-           FROM active_sessions
-           WHERE is_temp = 1 OR idcard IS NULL OR idcard = ''
-           ORDER BY last_update DESC
-           LIMIT 1`
-        );
-      } catch (_error) {
-        session = sqliteGet<{
-          id: number;
-          pcucode: string | null;
-          visitno: number | null;
-          idcard: string | null;
-          is_temp: number | null;
-        }>(
-          sqlite,
-          `SELECT id, pcucode, visitno, idcard, 0 as is_temp
-           FROM active_sessions
-           WHERE idcard IS NULL OR idcard = ''
-           ORDER BY last_update DESC
-           LIMIT 1`
-        );
-      }
-    }
-  }
-
+  // ถ้าไม่พบ session → handleCombinedVitals จะสร้างให้แล้ว
+  // ไม่ต้องสร้างซ้ำที่นี่เพราะจะทำให้ session เก่าถูกลบ
   if (!session) {
     return { ok: false, reason: "session_not_found" };
   }

@@ -2,12 +2,15 @@
 #ifdef ESP32
   #include <WiFi.h>
   #include <WebServer.h>
+  #include <HTTPClient.h>
   #include <esp_wifi.h>
   #define BOARD_TYPE "ESP32"
   WebServer server(80);
 #elif defined(ESP8266)
   #include <ESP8266WiFi.h>
   #include <ESP8266WebServer.h>
+  #include <ESP8266HTTPClient.h>
+  #include <WiFiClient.h>
   #define BOARD_TYPE "ESP8266"
   ESP8266WebServer server(80);
 #else
@@ -67,6 +70,7 @@ struct DeviceInfo {
   String deviceId;
   String deviceName;
   String macAddress;
+  String ipAddress;  // เพิ่ม IP address
   unsigned long lastSeen;
   bool online;
 };
@@ -85,7 +89,7 @@ void setupWebServer();
 void handleVitals();
 void handleDeviceStatus();
 void handleNotFound();
-void updateDevice(String deviceId, String deviceName, String mac);
+void updateDevice(String deviceId, String deviceName, String mac, String ipAddress);
 void cleanupOfflineDevices();
 void sendToSerial(String jsonString);
 void printDeviceList();
@@ -93,6 +97,7 @@ void setupLEDs();
 void updateRedLED();
 void blinkGreenLED();
 int getOnlineDeviceCount();
+void sendConfigToDevice(String deviceId, String model, String baudRate, String deviceIP = "");
 
 // ===== SETUP =====
 void setup() {
@@ -216,6 +221,47 @@ void loop() {
   if (millis() - lastCleanup > CLEANUP_INTERVAL) {
     cleanupOfflineDevices();
     lastCleanup = millis();
+  }
+  
+  // รับคำสั่งจาก Serial (จากคอมพิวเตอร์)
+  if (Serial.available()) {
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+    
+    Serial.println("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    Serial.println("📨 SERIAL COMMAND RECEIVED:");
+    Serial.println("   Raw: " + command);
+    Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    
+    if (command.startsWith("DEVICE_CONFIG:")) {
+      // รูปแบบ: DEVICE_CONFIG:deviceId:model:baudRate
+      // เช่น: DEVICE_CONFIG:8C-AA-B5-51-FB-A5:DHM-15B:4800
+      // หรือ: DEVICE_CONFIG:8C:AA:B5:51:FB:A5:DHM-15B:4800
+      
+      // ใช้ lastIndexOf เพื่อหา colon จากท้ายกลับมา (หลีกเลี่ยง colon ใน MAC address)
+      int lastColon = command.lastIndexOf(':');
+      int secondLastColon = command.lastIndexOf(':', lastColon - 1);
+      
+      if (secondLastColon > 14 && lastColon > secondLastColon) {
+        String targetDeviceId = command.substring(14, secondLastColon);
+        String model = command.substring(secondLastColon + 1, lastColon);
+        String baudRateStr = command.substring(lastColon + 1);
+        
+        Serial.println("\n📝 PARSED CONFIG COMMAND:");
+        Serial.println("  Target Device: " + targetDeviceId);
+        Serial.println("  Model: " + model);
+        Serial.println("  Baud Rate: " + baudRateStr);
+        Serial.println();
+        
+        // ส่ง Config ไปยัง Device ผ่าน HTTP
+        sendConfigToDevice(targetDeviceId, model, baudRateStr, "");
+      } else {
+        Serial.println("❌ Invalid CONFIG command format");
+        Serial.printf("   secondLastColon=%d, lastColon=%d\n", secondLastColon, lastColon);
+      }
+    } else {
+      Serial.println("⚠️  Unknown command: " + command);
+    }
   }
   
   delay(10);
@@ -404,8 +450,9 @@ void handleVitals() {
   
   Serial.println("--- END PARSED DATA ---");
   
-  // อัพเดทสถานะอุปกรณ์
-  updateDevice(deviceId, deviceName, mac);
+  // อัพเดทสถานะอุปกรณ์พร้อม IP address
+  String clientIP = server.client().remoteIP().toString();
+  updateDevice(deviceId, deviceName, mac, clientIP);
   
   // กระพริบ LED เขียว เมื่อได้รับข้อมูล
   blinkGreenLED();
@@ -460,6 +507,8 @@ void handleDeviceStatus() {
   String deviceName = doc["deviceName"].as<String>();
   String mac = doc["macAddress"].as<String>();
   unsigned long timestamp = doc["timestamp"].as<unsigned long>();
+  String currentModel = doc["currentModel"].as<String>();
+  long currentBaudRate = doc["currentBaudRate"].as<long>();
   
   // แสดงข้อมูลแบบละเอียด
   Serial.println("--- PARSED DATA ---");
@@ -471,16 +520,25 @@ void handleDeviceStatus() {
   Serial.println(mac);
   Serial.print("  Timestamp:   ");
   Serial.println(timestamp);
+  Serial.print("  Model:       ");
+  Serial.println(currentModel);
+  Serial.print("  Baud Rate:   ");
+  Serial.println(currentBaudRate);
   Serial.println("--- END PARSED DATA ---");
   
-  // อัพเดทสถานะอุปกรณ์
-  updateDevice(deviceId, deviceName, mac);
+  // อัพเดทสถานะอุปกรณ์พร้อม IP address
+  String clientIP = server.client().remoteIP().toString();
+  updateDevice(deviceId, deviceName, mac, clientIP);
   
   // กระพริบ LED เขียว เมื่อได้รับข้อมูล
   blinkGreenLED();
   
   // ส่งข้อมูลไปยัง Serial (คอมพิวเตอร์จะอ่าน)
   sendToSerial(body);
+  
+  // ❌ REMOVED AUTO-PUSH CONFIG to prevent override
+  // Device config should only be changed via explicit commands from the application
+  // NOT automatically reset to default values
   
   Serial.println("✅ Status processed successfully");
   Serial.println("========================================\n");
@@ -498,7 +556,7 @@ void handleNotFound() {
 }
 
 // ===== UPDATE DEVICE =====
-void updateDevice(String deviceId, String deviceName, String mac) {
+void updateDevice(String deviceId, String deviceName, String mac, String ipAddress) {
   unsigned long now = millis();
   bool found = false;
   
@@ -510,6 +568,7 @@ void updateDevice(String deviceId, String deviceName, String mac) {
         device.online = true;
         device.deviceName = deviceName;
         device.macAddress = mac;
+        device.ipAddress = ipAddress;
         found = true;
         break;
       }
@@ -521,6 +580,7 @@ void updateDevice(String deviceId, String deviceName, String mac) {
       newDevice.deviceId = deviceId;
       newDevice.deviceName = deviceName;
       newDevice.macAddress = mac;
+      newDevice.ipAddress = ipAddress;
       newDevice.lastSeen = now;
       newDevice.online = true;
       
@@ -538,6 +598,7 @@ void updateDevice(String deviceId, String deviceName, String mac) {
         connectedDevices[i].online = true;
         connectedDevices[i].deviceName = deviceName;
         connectedDevices[i].macAddress = mac;
+        connectedDevices[i].ipAddress = ipAddress;
         found = true;
         break;
       }
@@ -548,6 +609,7 @@ void updateDevice(String deviceId, String deviceName, String mac) {
       connectedDevices[deviceCount].deviceId = deviceId;
       connectedDevices[deviceCount].deviceName = deviceName;
       connectedDevices[deviceCount].macAddress = mac;
+      connectedDevices[deviceCount].ipAddress = ipAddress;
       connectedDevices[deviceCount].lastSeen = now;
       connectedDevices[deviceCount].online = true;
       deviceCount++;
@@ -637,6 +699,93 @@ void printDeviceList() {
   Serial.print(onlineCount);
   Serial.println(" online)");
   Serial.println("========================\n");
+}
+
+// ===== SEND CONFIG TO DEVICE =====
+void sendConfigToDevice(String deviceId, String model, String baudRate, String deviceIP) {
+  String targetIP = deviceIP;
+  
+  // ถ้าไม่ได้ระบุ IP → หาจาก deviceList
+  if (targetIP.length() == 0) {
+    bool found = false;
+    
+    #ifdef ESP32
+      for (const auto &device : connectedDevices) {
+        if (device.deviceId == deviceId && device.online) {
+          targetIP = device.ipAddress;
+          found = true;
+          break;
+        }
+      }
+    #else
+      for (int i = 0; i < deviceCount; i++) {
+        if (connectedDevices[i].deviceId == deviceId && connectedDevices[i].online) {
+          targetIP = connectedDevices[i].ipAddress;
+          found = true;
+          break;
+        }
+      }
+    #endif
+    
+    if (!found || targetIP.length() == 0) {
+      Serial.println("❌ Device not found or offline: " + deviceId);
+      return;
+    }
+  }
+  
+  Serial.println("\n📤 SENDING CONFIG TO DEVICE:");
+  Serial.println("  Target IP: " + targetIP);
+  Serial.println("  Device ID: " + deviceId);
+  Serial.println("  Model: " + model);
+  Serial.println("  Baud Rate: " + baudRate);
+  
+  // สร้าง JSON payload
+  StaticJsonDocument<128> doc;
+  doc["model"] = model;
+  doc["baudRate"] = baudRate.toInt();
+  
+  String jsonPayload;
+  serializeJson(doc, jsonPayload);
+  
+  // ส่ง HTTP POST ไปยัง Device
+  HTTPClient http;
+  
+  #ifdef ESP8266
+    WiFiClient client;
+    http.begin(client, "http://" + targetIP + "/api/config");
+  #else
+    http.begin("http://" + targetIP + "/api/config");
+  #endif
+  
+  http.addHeader("Content-Type", "application/json");
+  
+  int httpCode = http.POST(jsonPayload);
+  
+  if (httpCode > 0) {
+    Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    Serial.print("✅ HTTP Response Code: ");
+    Serial.println(httpCode);
+    
+    if (httpCode == 200) {
+      String response = http.getString();
+      Serial.println("📄 Response Body: " + response);
+      Serial.println("✅ Config sent to device successfully!");
+    } else {
+      Serial.println("⚠️  Non-200 response code");
+    }
+    Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+  } else {
+    Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    Serial.println("❌ HTTP Request Failed!");
+    Serial.print("   Error Code: ");
+    Serial.println(httpCode);
+    Serial.print("   Error: ");
+    Serial.println(http.errorToString(httpCode));
+    Serial.println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+  }
+  
+  http.end();
+  Serial.println("========================================\n");
 }
 
 // ===== SETUP LEDS =====

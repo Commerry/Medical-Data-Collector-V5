@@ -474,6 +474,16 @@ app.whenReady().then(async () => {
         serialConnected = status.connected;
         serialPortName = status.portName;
         emitToWindows(IPC_EVENTS.SERIAL_STATUS, status);
+      },
+      onDeviceNeedsConfig: async (deviceId, deviceName) => {
+        logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `🔍 Device ${deviceId} is in AUTO-DETECT mode`));
+        logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `ℹ️  Auto-push config is DISABLED - device will use its EEPROM config`));
+        logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `💡 To change config, use Settings UI and click Save`));
+        
+        // ❌ DISABLED Auto-Push Config
+        // Reason: Device should use its own EEPROM config until user explicitly changes it
+        // Automatic config push was causing devices to be reset to old database values
+        // even when they had valid configs stored in EEPROM
       }
     });
 
@@ -555,6 +565,16 @@ app.whenReady().then(async () => {
           serialConnected = status.connected;
           serialPortName = status.portName;
           emitToWindows(IPC_EVENTS.SERIAL_STATUS, status);
+        },
+        onDeviceNeedsConfig: async (deviceId, deviceName) => {
+          logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `🔍 Device ${deviceId} is in AUTO-DETECT mode`));
+          logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `ℹ️  Auto-push config is DISABLED - device will use its EEPROM config`));
+          logger.write(formatLogLine("[SERIAL-AUTOPUSH]", `💡 To change config, use Settings UI and click Save`));
+          
+          // ❌ DISABLED Auto-Push Config
+          // Reason: Device should use its own EEPROM config until user explicitly changes it
+          // Automatic config push was causing devices to be reset to old database values
+          // even when they had valid configs stored in EEPROM
         }
       });
       serialPortName = serialConfig.portName;
@@ -580,6 +600,13 @@ app.whenReady().then(async () => {
       });
     },
     restartSerialPort,
+    sendSerialCommand: async (command: string): Promise<boolean> => {
+      if (serialPortInstance && serialPortInstance.sendCommand) {
+        return await serialPortInstance.sendCommand(command);
+      }
+      console.warn("[MAIN] Cannot send serial command: serial port not initialized");
+      return false;
+    },
     // getBrokerStatus: () => ({ running: brokerRunning, port: brokerPort }),
     // getBrokerClients: () => brokerInstance.getClients(),
     getSerialStatus: () => ({ 
@@ -591,6 +618,15 @@ app.whenReady().then(async () => {
     resetSqliteDb: () => {
       sqlite = resetSqliteDb(userDataPath, sqlite);
       ipcContext.sqlite = sqlite;
+    },
+    emitLog: (message: string, level: 'info' | 'warn' | 'error' = 'info') => {
+      // Send to renderer process
+      emitToWindows(IPC_EVENTS.CONSOLE_LOG, { message, level, timestamp: new Date().toISOString() });
+      // Also log to file and console
+      const prefix = level === 'error' ? '❌' : level === 'warn' ? '⚠️' : 'ℹ️';
+      const logMessage = `${prefix} ${message}`;
+      logger.write(formatLogLine("[APP]", logMessage));
+      console.log(logMessage);
     }
   };
 

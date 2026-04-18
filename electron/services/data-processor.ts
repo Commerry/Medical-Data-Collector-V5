@@ -554,14 +554,25 @@ const handleCombinedVitals = async (
   }
   
   // Combine bp and bp2 into a single "bp/bp2" format measurement
+  // รองรับทั้ง:
+  //   1. bp=120, bp2=80 → "120/80" (จาก ESP32 BP Monitor)
+  //   2. bp="120/80" (จาก ESP8266 DHM-15B)
   if (payload.bp != null && payload.bp2 != null) {
     const combinedBP = `${payload.bp}/${payload.bp2}`;
     measurements.push({ deviceType: "bp", value: combinedBP });
-    ctx.writeLog(formatLogLine("[DEBUG]", `Combined BP: ${combinedBP} from bp=${payload.bp}, bp2=${payload.bp2}`));
+    ctx.writeLog(formatLogLine("[DEBUG]", `✅ Combined BP: ${combinedBP} from bp=${payload.bp}, bp2=${payload.bp2}`));
   } else if (payload.bp != null) {
-    measurements.push({ deviceType: "bp", value: payload.bp });
+    // bp อาจเป็น number (120) หรือ string ("120/80")
+    const bpValue = typeof payload.bp === 'string' && payload.bp.includes('/') 
+      ? payload.bp 
+      : String(payload.bp);
+    measurements.push({ deviceType: "bp", value: bpValue });
+    ctx.writeLog(formatLogLine("[DEBUG]", `✅ Extracted BP: ${bpValue} (type: ${typeof payload.bp})`));
   } else if (payload.bp2 != null) {
     measurements.push({ deviceType: "bp2", value: payload.bp2 });
+    ctx.writeLog(formatLogLine("[DEBUG]", `✅ Extracted BP2 only: ${payload.bp2}`));
+  } else {
+    ctx.writeLog(formatLogLine("[DEBUG]", `❌ No BP data found`));
   }
   
   if (payload.pressure != null) measurements.push({ deviceType: "bp", value: payload.pressure });
@@ -673,121 +684,57 @@ const handleCombinedVitals = async (
       ctx.emit?.("session:started", { idcard: idcardValue });
     }
   }
-  // ===== กรณีไม่มี ID Card (เครื่องที่ 2: Scale - น้ำหนัก/ส่วนสูง) =====
-  // กฎ: น้ำหนัก-ส่วนสูงจะต้อง stamp ตาม ID Card ล่าสุดเท่านั้น
-  // ถ้าไม่เคยมี ID Card มาก่อน → ไม่บันทึก
-  // ถ้าเวลาเกิน 5 นาที → ไม่บันทึก (ไม่ทำตามขั้นตอน)
+  // ===== กรณีไม่มี ID Card - ใช้ Temp Session เดิมหรือสร้างใหม่ =====
   else {
-    ctx.writeLog(formatLogLine("[SESSION]", "[WEIGHT/HEIGHT] Received measurement without ID Card - looking for latest session"));
+    ctx.writeLog(formatLogLine("[SESSION]", "⚠️ No ID Card - Using/creating temporary session to display vitals"));
     
-    const latestSession = sqliteGet<{ 
-      id: number; 
-      idcard: string | null; 
-      is_temp?: number | null;
-      last_update: string;
-    }>(
-      ctx.sqlite,
-      `SELECT id, idcard, is_temp, last_update
-       FROM active_sessions 
-       WHERE idcard IS NOT NULL AND idcard != '' AND (is_temp IS NULL OR is_temp = 0)
-       ORDER BY last_update DESC 
-       LIMIT 1`
-    );
-
-    if (!latestSession || !latestSession.idcard) {
-      ctx.writeLog(
-        formatLogLine(
-          "[SESSION]", 
-          "[REJECTED] ❌ No active session with ID Card found - Weight/Height requires ID Card scan first"
-        )
+    // ตรวจสอบว่ามี temp session อยู่แล้วหรือไม่
+    let tempSession: { id: number } | undefined;
+    try {
+      tempSession = sqliteGet<{ id: number }>(
+        ctx.sqlite,
+        `SELECT id FROM active_sessions 
+         WHERE is_temp = 1 OR idcard IS NULL OR idcard = ''
+         ORDER BY last_update DESC LIMIT 1`
       );
-      ctx.emit?.("toast:show", {
-        variant: "destructive",
-        title: "❌ ID Card Required",
-        description: "Please scan ID Card before measuring weight/height"
-      });
-      return;
-    }
-
-    // ตรวจสอบ Timeout (5 นาที)
-    const lastUpdateTime = new Date(latestSession.last_update + ' UTC').getTime();
-    const currentTime = Date.now();
-    const timeDiffMinutes = (currentTime - lastUpdateTime) / (1000 * 60);
-    const TIMEOUT_MINUTES = 5;
-    
-    ctx.writeLog(
-      formatLogLine(
-        "[SESSION]", 
-        `[TIMEOUT-CHECK] Session ${latestSession.idcard} updated ${timeDiffMinutes.toFixed(2)} minutes ago (limit: ${TIMEOUT_MINUTES} min)`
-      )
-    );
-    
-    if (timeDiffMinutes > TIMEOUT_MINUTES) {
-      ctx.writeLog(
-        formatLogLine(
-          "[SESSION]", 
-          `[REJECTED] ⏱️ Session expired (${timeDiffMinutes.toFixed(2)} min > ${TIMEOUT_MINUTES} min) - Please scan ID Card again`
-        )
+    } catch (_error) {
+      tempSession = sqliteGet<{ id: number }>(
+        ctx.sqlite,
+        `SELECT id FROM active_sessions 
+         WHERE idcard IS NULL OR idcard = ''
+         ORDER BY last_update DESC LIMIT 1`
       );
-      ctx.emit?.("toast:show", {
-        variant: "destructive",
-        title: "⏱️ Session Expired",
-        description: `Too late! Please scan ID Card again (${timeDiffMinutes.toFixed(1)} min exceeded)`
-      });
-      return;
     }
-
-    // ใช้ idcard จาก session ล่าสุด
-    idcardValue = latestSession.idcard;
-    ctx.writeLog(
-      formatLogLine(
-        "[SESSION]", 
-        `[ACCEPTED] ✅ Using session ${idcardValue} (${timeDiffMinutes.toFixed(2)} min ago, within ${TIMEOUT_MINUTES} min limit) for weight/height measurement`
-      )
-    );
-  }
-
-  // ===== ตรวจจับและ resolve visitno ถ้ายังเป็น null (session ยังไม่ได้ query MySQL visit) =====
-  const currentSession = sqliteGet<{ id: number; visitno: number | null; pcucode: string | null; pid: number | null; pcucodeperson: string | null }>(
-    ctx.sqlite,
-    "SELECT id, visitno, pcucode, pid, pcucodeperson FROM active_sessions WHERE idcard = ?",
-    [idcardValue]
-  );
-
-  if (currentSession && (currentSession.visitno == null || currentSession.pcucode == null)) {
-    // Session มี idcard แต่ยัง parse ไม่มี visitno - ต้องหาจาก MySQL
-    if (ctx.getMySqlStatus && ctx.getMySqlStatus().connected && currentSession.pid && currentSession.pcucodeperson) {
+    
+    if (tempSession) {
+      // มี temp session อยู่แล้ว → UPDATE last_update เพื่อรีเซ็ต timeout
+      ctx.writeLog(formatLogLine("[SESSION]", `✅ Using existing temp session id=${tempSession.id} (preserving vitals)`));
+      sqliteRun(
+        ctx.sqlite,
+        `UPDATE active_sessions SET last_update = datetime('now') WHERE id = ?`,
+        [tempSession.id]
+      );
+    } else {
+      // ไม่มี temp session → สร้างใหม่
+      ctx.writeLog(formatLogLine("[SESSION]", "✅ Creating new temp session (no existing session)"));
       try {
-        const visitRows = await mysqlQuery<VisitRecord[]>(
-          ctx.mysqlPool,
-          `SELECT pcucode, visitno, visitdate
-           FROM visit
-           WHERE pcucodeperson = ? AND pid = ? AND visitdate = CURDATE()
-           ORDER BY visitno DESC
-           LIMIT 1`,
-          [currentSession.pcucodeperson, currentSession.pid]
+        sqliteRun(
+          ctx.sqlite,
+          `INSERT INTO active_sessions (idcard, session_start, last_update, is_temp)
+           VALUES (NULL, datetime('now'), datetime('now'), 1)`
         );
-
-        if (visitRows.length > 0) {
-          const visit = visitRows[0];
-          sqliteRun(
-            ctx.sqlite,
-            `UPDATE active_sessions
-             SET pcucode = ?, visitno = ?, visitdate = ?, last_update = datetime('now')
-             WHERE id = ?`,
-            [visit.pcucode, visit.visitno, toSqliteDate(visit.visitdate), currentSession.id]
-          );
-          ctx.writeLog(formatLogLine("[SESSION]", `[RESOLVED] Found visitno=${visit.visitno} for ${idcardValue}`));
-          ctx.emit?.("session:updated", { idcard: idcardValue, field: "visitno" });
-        } else {
-          ctx.writeLog(formatLogLine("[SESSION]", `[WARNING] No visit found today for ${idcardValue}`));
-        }
-      } catch (error) {
-        ctx.writeLog(formatLogLine("[SESSION]", `[ERROR] Failed to resolve visitno: ${error}`));
+      } catch (_error) {
+        sqliteRun(
+          ctx.sqlite,
+          `INSERT INTO active_sessions (idcard, session_start, last_update)
+           VALUES (NULL, datetime('now'), datetime('now'))`
+        );
       }
     }
+    
+    ctx.writeLog(formatLogLine("[SESSION]", "✅ Temp session ready for display (not synced to MySQL)"));
   }
-
+  
   // Process each measurement
   let updatedFields: string[] = [];
   for (const { deviceType, value } of measurements) {
@@ -969,12 +916,8 @@ const handleCombinedVitals = async (
         status: "success"
       });
       
-      // Show success toast for MySQL stamp
-      ctx.emit?.("toast:show", {
-        variant: "success",
-        title: "✅ Data Synced",
-        description: `${mysqlFieldName} saved to database`
-      });
+      // ❌ ปิด toast สำหรับ MySQL sync เพราะแสดงบ่อยเกินไป
+      // ให้ UI แสดง indicator ผ่าน session:updated event แทน
 
       // For BP, handleVitalSign already updated SQLite with combined value - don't overwrite it
       // For other measurements, update SQLite
@@ -1030,12 +973,8 @@ const handleCombinedVitals = async (
     ctx.emit?.("session:updated", { idcard: idcardValue, fields: updatedFields });
     ctx.emit?.("data:updated", { idcard: idcardValue, fields: updatedFields });
     
-    // Show toast notification for data update
-    ctx.emit?.("toast:show", {
-      variant: "default",
-      title: "📊 Data Updated",
-      description: `Updated: ${updatedFields.join(', ')} for ${idcardValue || 'session'}`
-    });
+    // ❌ ปิด toast notification เพราะแสดงซ้ำกัน
+    // UI จะแสดงผ่าน session:updated event แทน
     
     // Show notification if idcard is available
     if (idcardValue && ctx.showNotification) {

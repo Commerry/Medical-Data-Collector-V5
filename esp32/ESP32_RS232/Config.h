@@ -55,7 +55,7 @@ const char* CENTER_IP = "10.1.10.1";            // IP Address ของ Center
 //   - "WeightScale_Room1"  - เครื่องชั่งห้อง 1
 //   - "BPMonitor_Room2"    - เครื่องวัดความดันห้อง 2
 //   - "Thermometer_Main"   - เครื่องวัดอุณหภูมิหลัก
-const char* DEFAULT_DEVICE_NAME = "DEVICE W:02";
+const char* DEFAULT_DEVICE_NAME = "DEVICE W:04";
 
 // =============================================================================
 // ===== DATA STRUCTURE =====

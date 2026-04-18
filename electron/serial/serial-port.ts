@@ -7,6 +7,10 @@ export type SerialDevice = {
   macAddress: string;
   lastSeen: Date;
   online: boolean;
+  currentModel?: string;
+  currentBaudRate?: number;
+  boardType?: string;       // "ESP32" หรือ "ESP8266"
+  configurable?: boolean;   // true = สามารถ config ได้ (ESP8266), false = ไม่ต้อง config (ESP32)
 };
 
 export type SerialPortOptions = {
@@ -15,6 +19,7 @@ export type SerialPortOptions = {
   onMessage?: (payload: { deviceId: string; deviceType: string; message: string }) => void;
   onDevicesUpdated?: (devices: SerialDevice[]) => void;
   onStatusChanged?: (status: { connected: boolean; portName: string }) => void;
+  onDeviceNeedsConfig?: (deviceId: string, deviceName: string) => void;
   writeLog?: (message: string) => void;
 };
 
@@ -22,6 +27,7 @@ export type SerialPortInstance = {
   port: SerialPort;
   isConnected: () => boolean;
   getDevices: () => SerialDevice[];
+  sendCommand: (command: string) => Promise<boolean>;
   disconnect: () => void;
 };
 
@@ -34,6 +40,7 @@ export const startSerialPort = ({
   onMessage,
   onDevicesUpdated,
   onStatusChanged,
+  onDeviceNeedsConfig,
   writeLog
 }: SerialPortOptions): SerialPortInstance => {
   let isConnected = false;
@@ -46,12 +53,18 @@ export const startSerialPort = ({
     onDevicesUpdated?.(Array.from(devices.values()));
   };
 
-  const updateDevice = (deviceId: string, deviceName: string, macAddress: string) => {
+  const updateDevice = (deviceId: string, deviceName: string, macAddress: string, currentModel?: string, currentBaudRate?: number, boardType?: string, configurable?: boolean) => {
     const existing = devices.get(deviceId);
+    const isAutoDetect = currentModel === "AUTO-DETECT";
+    
     if (existing) {
       writeLog?.(`[SERIAL-DEVICE] Updated: ${deviceId} (${deviceName})`);
       existing.lastSeen = new Date();
       existing.online = true;
+      if (currentModel) existing.currentModel = currentModel;
+      if (currentBaudRate) existing.currentBaudRate = currentBaudRate;
+      if (boardType) existing.boardType = boardType;
+      if (configurable !== undefined) existing.configurable = configurable;
     } else {
       writeLog?.(`[SERIAL-DEVICE] New device: ${deviceId} (${deviceName}) MAC: ${macAddress}`);
       devices.set(deviceId, {
@@ -59,11 +72,21 @@ export const startSerialPort = ({
         deviceName,
         macAddress,
         lastSeen: new Date(),
-        online: true
+        online: true,
+        currentModel,
+        currentBaudRate,
+        boardType,
+        configurable
       });
     }
     writeLog?.(`[SERIAL-DEVICE] Total devices: ${devices.size}`);
     emitDevicesUpdated();
+    
+    // ✅ Auto-Push Config ถ้า Device ยังอยู่ใน AUTO-DETECT mode
+    if (isAutoDetect && onDeviceNeedsConfig) {
+      writeLog?.(`[SERIAL-AUTOPUSH] 🔍 Device ${deviceId} is in AUTO-DETECT mode - checking for saved config...`);
+      onDeviceNeedsConfig(deviceId, deviceName);
+    }
   };
 
   const checkDeviceTimeout = () => {
@@ -142,26 +165,21 @@ export const startSerialPort = ({
         // Log ทุกบรรทัดที่รับมา (DEBUG)
         writeLog?.(`[SERIAL-RAW] ${trimmedLine}`);
         
-        // ========== PARSE DEBUG MESSAGES ==========
-        // Pattern: "Station X: MAC_ADDRESS"
+        // ========== PARSE DEBUG MESSAGES (ไม่สร้าง Device) ==========
+        // Pattern: "Station X: MAC_ADDRESS" - เก็บไว้ใน log เฉยๆ ไม่สร้าง device
         const stationMatch = trimmedLine.match(/Station\s+(\d+):\s+([0-9A-Fa-f:]{17})/);
         if (stationMatch) {
           const stationNum = stationMatch[1];
           const macAddress = stationMatch[2].toUpperCase();
-          const deviceId = `DEVICE_${stationNum.padStart(3, '0')}`;
-          const deviceName = `Device ${stationNum}`;
-          
-          writeLog?.(`[SERIAL-PARSE] Detected device from Station line: ${deviceId} MAC: ${macAddress}`);
-          updateDevice(deviceId, deviceName, macAddress);
-          return; // ไม่ต้อง process ต่อ
+          writeLog?.(`[SERIAL-DEBUG] AP Station ${stationNum}: ${macAddress} (not creating device - waiting for device_status)`);
+          return; // ไม่สร้าง device จาก Station pattern
         }
         
         // Pattern: "Method X - ... Y stations" หรือ "softAPgetStationNum(): Y"
         const countMatch = trimmedLine.match(/(?:(\d+)\s+stations?|softAPgetStationNum\(\):\s*(\d+))/i);
         if (countMatch) {
           const count = parseInt(countMatch[1] || countMatch[2]);
-          writeLog?.(`[SERIAL-PARSE] Detected ${count} stations`);
-          // อาจจะเคลียร์ offline devices ที่เกินจำนวนนี้ในอนาคต
+          writeLog?.(`[SERIAL-DEBUG] Detected ${count} stations`);
           return;
         }
         
@@ -181,7 +199,15 @@ export const startSerialPort = ({
           
           // Handle device status message
           if (data.type === "device_status") {
-            updateDevice(data.deviceId, data.deviceName || data.deviceId, data.macAddress || "");
+            updateDevice(
+              data.deviceId, 
+              data.deviceName || data.deviceId, 
+              data.macAddress || "",
+              data.currentModel,
+              data.currentBaudRate,
+              data.boardType,
+              data.configurable
+            );
           }
           
           // Handle vitals data message
@@ -396,6 +422,30 @@ export const startSerialPort = ({
     return isConnected;
   };
 
+  const sendCommand = (command: string): Promise<boolean> => {
+    return new Promise((resolve) => {
+      if (!port || !isConnected) {
+        writeLog?.(`[SERIAL-CMD] ❌ ไม่สามารถส่งคำสั่งได้: Serial Port ไม่ได้เชื่อมต่อ`);
+        writeLog?.(`[SERIAL-CMD] 📋 คำสั่งที่พยายามส่ง: ${command}`);
+        resolve(false);
+        return;
+      }
+
+      writeLog?.(`[SERIAL-CMD] 📤 กำลังส่งคำสั่ง: ${command}`);
+      writeLog?.(`[SERIAL-CMD] 🔌 Port: ${portName}, Connected: ${isConnected}`);
+      
+      port.write(command + '\n', (err) => {
+        if (err) {
+          writeLog?.(`[SERIAL-CMD] ❌ ส่งคำสั่งไม่สำเร็จ: ${err.message}`);
+          resolve(false);
+        } else {
+          writeLog?.(`[SERIAL-CMD] ✅ ส่งคำสั่งสำเร็จ`);
+          resolve(true);
+        }
+      });
+    });
+  };
+
   // Auto-connect
   connect();
 
@@ -403,6 +453,7 @@ export const startSerialPort = ({
     port: port!,
     isConnected: getIsConnected,
     getDevices,
+    sendCommand,
     disconnect: disconnect as () => Promise<void>
   };
 };

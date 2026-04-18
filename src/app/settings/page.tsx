@@ -14,6 +14,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { DatabaseSection } from "@/components/settings/database-section";
 import { SerialSection } from "@/components/settings/serial-section";
+import { DeviceConfigSection } from "@/components/settings/device-config-section";
 import { ApplicationSection } from "@/components/settings/application-section";
 import { ThemeSection } from "@/components/settings/theme-section";
 import { SaveSection } from "@/components/settings/save-section";
@@ -41,6 +42,20 @@ export default function SettingsPage() {
     "idle"
   );
   const [testMessage, setTestMessage] = useState<string>("");
+
+  // Listen for console log events from main process
+  useEffect(() => {
+    const unsubscribe = ipc.on<{ message: string; level: string; timestamp: string }>('console:log', (payload) => {
+      const style = payload.level === 'error' ? 'color: red; font-weight: bold' 
+        : payload.level === 'warn' ? 'color: orange; font-weight: bold' 
+        : 'color: blue';
+      console.log(`%c${payload.message}`, style);
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (config) {
@@ -153,6 +168,10 @@ export default function SettingsPage() {
           <Separator />
 
           <SerialSection form={form} updateField={updateField} />
+
+          <Separator />
+
+          <DeviceConfigSection />
 
           <Separator />
 

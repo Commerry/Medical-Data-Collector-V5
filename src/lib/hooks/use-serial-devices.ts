@@ -9,6 +9,10 @@ export type SerialDevice = {
   macAddress: string;
   lastSeen: string;
   online: boolean;
+  currentModel?: string;
+  currentBaudRate?: number;
+  boardType?: string;        // "ESP32" หรือ "ESP8266"
+  configurable?: boolean;    // true = config ได้, false = ไม่ต้อง config
 };
 
 export const useSerialDevices = () => {

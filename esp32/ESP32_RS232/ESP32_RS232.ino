@@ -66,17 +66,22 @@
 #ifdef ESP32
   #include <WiFi.h>
   #include <HTTPClient.h>
+  #include <WebServer.h>
   #include <EEPROM.h>
   #define EEPROM_SIZE 512
+  WebServer server(80);
 #elif defined(ESP8266)
   #include <ESP8266WiFi.h>
   #include <ESP8266HTTPClient.h>
+  #include <ESP8266WebServer.h>
   #include <WiFiClient.h>
   #include <SoftwareSerial.h>
   #include <EEPROM.h>
   #define EEPROM_SIZE 512
+  ESP8266WebServer server(80);
 #endif
 
+#include <ArduinoJson.h>
 #include "Config.h"
 
 // =============================================================================
@@ -223,14 +228,28 @@ void sendBPData(String jsonData) {
   // สร้าง nested data object
   JsonObject dataObj = doc.createNestedObject("data");
   
+  // รองรับทั้ง 2 รูปแบบ:
+  // 1. ESP32: bp=120 (int), bp2=80 (int) จาก BP Monitor
+  // 2. ESP8266: bp="120/68" (string) จาก DHM-15B
   if (inDoc.containsKey("bp")) {
-    dataObj["bp"] = inDoc["bp"].as<int>();
+    if (inDoc["bp"].is<String>()) {
+      // กรณีเป็น string "120/68" จาก DHM-15B
+      String bpStr = inDoc["bp"].as<String>();
+      dataObj["bp"] = bpStr;  // ส่งเป็น string ไปตรงๆ
+      Serial.printf("   📊 BP (string): %s\n", bpStr.c_str());
+    } else {
+      // กรณีเป็น int แยกกัน จาก ESP32 BP Monitor
+      dataObj["bp"] = inDoc["bp"].as<int>();
+      if (inDoc.containsKey("bp2")) {
+        dataObj["bp2"] = inDoc["bp2"].as<int>();
+      }
+      Serial.printf("   📊 BP (int): %d/%d\n", inDoc["bp"].as<int>(), inDoc["bp2"].as<int>());
+    }
   }
-  if (inDoc.containsKey("bp2")) {
-    dataObj["bp2"] = inDoc["bp2"].as<int>();
-  }
+  
   if (inDoc.containsKey("pulse")) {
     dataObj["pulse"] = inDoc["pulse"].as<int>();
+    Serial.printf("   💓 Pulse: %d bpm\n", inDoc["pulse"].as<int>());
   }
   
   dataObj["timestamp"] = millis();
@@ -513,7 +532,17 @@ void onRS232DataReceived(String jsonData) {
     sendBPData(jsonData);
     
   #elif defined(ESP8266)
-    // ===== ESP8266: เครื่องชั่ง - ต้องมีทั้ง Weight และ Height ถึงจะส่ง =====
+    // ===== ESP8266: อ่าน deviceType ก่อน =====
+    String deviceType = doc.containsKey("deviceType") ? doc["deviceType"].as<String>() : "weight_height";
+    
+    // ===== กรณี BP Monitor (DHM-15B) - ส่งทันทีแบบ ESP32 =====
+    if (deviceType == "blood_pressure") {
+      Serial.println("✅ ตรวจพบข้อมูล BP จาก DHM-15B → ส่งทันที");
+      sendBPData(jsonData);
+      return;
+    }
+    
+    // ===== กรณี Weight/Height Scale - รอให้ครบทั้งสองค่าก่อนส่ง =====
     bool hasWeight = doc.containsKey("weight");
     bool hasHeight = doc.containsKey("height");
     bool hasTemp = doc.containsKey("temp");
@@ -577,6 +606,150 @@ void onRS232DataReceived(String jsonData) {
   Serial.println("✅ ส่งข้อมูลครบทั้งหมดแล้ว\n");
 }
 
+// ===== ส่ง Device Status + Current Config ไปยัง Center =====
+void sendDeviceStatus() {
+  // ตรวจสอบ WiFi
+  if (!ensureWiFiConnected()) {
+    return;
+  }
+  
+  ConfigData* cfg = Config_get();
+  
+  // สร้าง URL
+  String url = String("http://") + CENTER_IP + "/api/status";
+  
+  // ดึง Current Config ที่กำลังใช้งาน (จาก EEPROM หรือ Default)
+  #ifdef ESP8266
+    String modelName = RS232_getModelName(currentModel);  // ใช้ currentModel (uint8_t) จาก RS232Reader_Weight.h
+    long baudRate = RS232_getCurrentBaudRate();           // ใช้ baud rate ที่กำลังใช้งาน
+  #else
+    // ESP32 ใช้ BP เท่านั้น - fixed config
+    String modelName = "BP-MONITOR";
+    long baudRate = 115200;
+  #endif
+  
+  // สร้าง JSON Payload
+  StaticJsonDocument<256> doc;
+  doc["type"] = "device_status";
+  doc["deviceId"] = WiFi.macAddress();
+  doc["deviceName"] = cfg->deviceName;
+  doc["macAddress"] = WiFi.macAddress();
+  doc["timestamp"] = millis();
+  doc["currentModel"] = modelName;
+  doc["currentBaudRate"] = baudRate;
+  
+  // ส่งข้อมูล Board Type เพื่อแยกว่าเป็น ESP32 หรือ ESP8266
+  #ifdef ESP32
+    doc["boardType"] = "ESP32";
+    doc["configurable"] = false;  // ESP32 ไม่ต้อง config (ใช้ BP Monitor เท่านั้น)
+  #elif defined(ESP8266)
+    doc["boardType"] = "ESP8266";
+    doc["configurable"] = true;   // ESP8266 config ได้ (Weight Scale)
+  #endif
+  
+  String payload;
+  serializeJson(doc, payload);
+  
+  // ส่ง HTTP POST
+  HTTPClient http;
+  
+  #ifdef ESP8266
+    WiFiClient client;
+    http.begin(client, url);
+  #else
+    http.begin(url);
+  #endif
+  
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(5000);
+  
+  int httpCode = http.POST(payload);
+  
+  if (httpCode == 200) {
+    Serial.println("✅ Device Status sent: " + modelName + " @ " + String(baudRate));
+  } else if (httpCode > 0) {
+    Serial.printf("⚠️  Device Status HTTP Error: %d\n", httpCode);
+  }
+  
+  http.end();
+}
+
+// ===== HTTP Server Handler - รับ Config จาก Center =====
+void handleConfig() {
+  if (server.hasArg("plain") == false) {
+    server.send(400, "application/json", "{\"error\":\"No data received\"}");
+    return;
+  }
+  
+  String body = server.arg("plain");
+  Serial.println("\n📝 CONFIG RECEIVED FROM CENTER:");
+  Serial.println(body);
+  
+  // Parse JSON
+  StaticJsonDocument<128> doc;
+  DeserializationError error = deserializeJson(doc, body);
+  
+  if (error) {
+    Serial.print("❌ JSON parse error: ");
+    Serial.println(error.c_str());
+    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    return;
+  }
+  
+  // ดึงข้อมูล
+  String model = doc["model"].as<String>();
+  int baudRate = doc["baudRate"].as<int>();
+  
+  Serial.println("  Model: " + model);
+  Serial.print("  Baud Rate: ");
+  Serial.println(baudRate);
+  
+  #ifdef ESP8266
+    // ดึง Config ปัจจุบัน
+    String currentModelName = RS232_getModelName(currentModel);
+    long currentBaud = RS232_getCurrentBaudRate();
+    
+    // เช็คว่า Config ใหม่ซ้ำกับเก่าหรือไม่
+    if (model == currentModelName && baudRate == currentBaud) {
+      Serial.println("ℹ️  Config already matches - no change needed");
+      server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Already configured\"}");
+      return;
+    }
+    
+    Serial.println("🔄 Applying new config (no restart needed)...");
+    
+    // บันทึก Config ลง EEPROM
+    if (model == "DHM-100") {
+      RS232_saveConfig(MODEL_DHM100, baudRate);
+    } else if (model == "DHM-300") {
+      RS232_saveConfig(MODEL_DHM300, baudRate);
+    } else if (model == "DHM-15B") {
+      RS232_saveConfig(MODEL_DHM15B, baudRate);
+    } else {
+      Serial.println("❌ Unknown model: " + model);
+      server.send(400, "application/json", "{\"error\":\"Unknown model\"}");
+      return;
+    }
+    
+    Serial.println("✅ Config saved to EEPROM");
+    
+    // โหลด Config ใหม่โดยไม่ต้อง Restart
+    Serial.println("📡 Reloading RS232 with new config...");
+    RS232_begin();  // จะโหลด Config จาก EEPROM อัตโนมัติ
+    
+    Serial.println("✅ Config applied successfully!");
+    server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Config applied\"}");
+    
+    // ส่ง Device Status ทันที (เพื่อยืนยัน Config ใหม่)
+    delay(100);
+    sendDeviceStatus();
+  #else
+    // ESP32 ไม่รองรับ (เครื่อง BP ใช้ Baud rate เดียว)
+    Serial.println("⚠️  ESP32 does not support config change");
+    server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"ESP32 does not need config\"}");
+  #endif
+}
+
 // ===== Setup =====
 void setup() {
   Serial.begin(115200);
@@ -615,7 +788,16 @@ void setup() {
     // ตั้งค่า WiFi Auto-Reconnect
     WiFi.setAutoReconnect(true);
     WiFi.persistent(true);
+    
+    // ส่ง Device Status ทันทีเมื่อ Online (เพื่ออัพเดต UI)
+    delay(1000); // รอให้ WiFi stable
+    sendDeviceStatus();
   }
+  
+  // เริ่มต้น HTTP Server สำหรับรับ Config
+  server.on("/api/config", HTTP_POST, handleConfig);
+  server.begin();
+  Serial.println("✅ HTTP Server started on port 80");
   
   // เริ่มต้น RS232
   RS232_begin();
@@ -644,6 +826,46 @@ void loop() {
       delay(1000);
       ESP.restart();
     }
+    #ifdef ESP8266
+    // คำสั่งกำหนด Device Model (สำหรับ ESP8266 เท่านั้น)
+    else if (command.startsWith("config ")) {
+      String model = command.substring(7);  // ตัดคำว่า "config " ออก
+      model.trim();
+      
+      if (model == "dhm-100") {
+        Serial.println("\n✅ กำหนด Device Model: DHM-100");
+        RS232_saveConfig(MODEL_DHM100, BAUD_9600);
+        delay(1000);
+        ESP.restart();
+      }
+      else if (model == "dhm-300") {
+        Serial.println("\n✅ กำหนด Device Model: DHM-300");
+        RS232_saveConfig(MODEL_DHM300, BAUD_4800);
+        delay(1000);
+        ESP.restart();
+      }
+      else if (model == "dhm-15b") {
+        Serial.println("\n✅ กำหนด Device Model: DHM-15B");
+        RS232_saveConfig(MODEL_DHM15B, BAUD_4800);
+        delay(1000);
+        ESP.restart();
+      }
+      else if (model == "auto") {
+        Serial.println("\n✅ ลบ Config → ใช้ Auto-Detection");
+        // ลบ config โดยเซ็ต magic เป็น 0
+        EEPROM.begin(EEPROM_SIZE);
+        EEPROM.write(EEPROM_CONFIG_ADDR, 0);
+        EEPROM.commit();
+        delay(1000);
+        ESP.restart();
+      }
+      else {
+        Serial.println("\n❌ คำสั่งไม่ถูกต้อง!");
+        Serial.println("   ใช้: CONFIG <model>");
+        Serial.println("   Model: DHM-100 | DHM-300 | DHM-15B | AUTO");
+      }
+    }
+    #endif
   }
   
   // อัพเดท LED
@@ -692,7 +914,18 @@ void loop() {
     lastWiFiCheck = millis();
     
     // พยายาม reconnect ถ้า WiFi หลุด
+    bool wasDisconnected = (WiFi.status() != WL_CONNECTED);
     ensureWiFiConnected();
+    
+    // ส่ง Device Status + Current Config ไปยัง Center
+    if (WiFi.status() == WL_CONNECTED) {
+      sendDeviceStatus();
+      
+      // ถ้าเพิ่ง reconnect สำเร็จ ส่งทันที
+      if (wasDisconnected) {
+        Serial.println("📡 WiFi reconnected - sending device status...");
+      }
+    }
     
     // แสดงสถานะ RS232 ก่อนเสมอ
     Serial.println("\n📊 สถานะระบบ:");
@@ -739,6 +972,9 @@ void loop() {
     
     Serial.println();
   }
+  
+  // จัดการ HTTP Server requests
+  server.handleClient();
   
   // อ่านข้อมูล RS232 (passive receiver - รับข้อมูลที่ส่งมาอย่างเดียว)
   RS232_loop();

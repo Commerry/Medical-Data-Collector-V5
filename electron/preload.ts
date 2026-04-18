@@ -13,6 +13,10 @@ const allowedChannels = [
   "serial:get-devices",
   "serial:get-ports",
   "serial:test-device",
+  "device:get-config",
+  "device:set-config",
+  "device:get-all-configs",
+  "device:delete-config",
   "session:get-active",
   "session:get-all",
   "history:get-visits",
@@ -30,7 +34,8 @@ const allowedEvents = [
   "serial:devices-updated",
   "serial:status",
   "serial:device-test-result",
-  "toast:show"
+  "toast:show",
+  "console:log"
 ];
 
 contextBridge.exposeInMainWorld("mdc", {

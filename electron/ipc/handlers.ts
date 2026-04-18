@@ -1,9 +1,9 @@
 import type { IpcMain } from "electron";
-import { IPC_CHANNELS } from "./events";
+import { IPC_CHANNELS, IPC_EVENTS } from "./events";
 import type { AppConfig } from "../config/app-config";
 import type { SqliteDb } from "../database/sqlite";
 import { createMySqlPool, testMySqlConnection } from "../database/mysql";
-import { sqliteAll, sqliteGet } from "../database/sqlite";
+import { sqliteAll, sqliteGet, sqliteRun } from "../database/sqlite";
 import { listSerialPorts } from "../serial/serial-port";
 import type { SerialDevice } from "../serial/serial-port";
 import * as os from "os";
@@ -15,12 +15,14 @@ export type IpcContext = {
   setConfig: (partial: Partial<AppConfig>) => void;
   updateMySqlPool: (config: AppConfig["database"]) => void;
   restartSerialPort: (config: AppConfig["serial"]) => Promise<void>;
+  sendSerialCommand: (command: string) => Promise<boolean>;
   // getBrokerStatus: () => { running: boolean; port: number };
   // getBrokerClients: () => { clientId: string; ip: string | null }[];
   getSerialStatus: () => { connected: boolean; portName: string };
   getSerialDevices: () => SerialDevice[];
   getMySqlStatus: () => { connected: boolean };
   resetSqliteDb: () => void;
+  emitLog: (message: string, level?: 'info' | 'warn' | 'error') => void;
 };
 
 export const registerIpcHandlers = (ipcMain: IpcMain, ctx: IpcContext) => {
@@ -108,6 +110,103 @@ export const registerIpcHandlers = (ipcMain: IpcMain, ctx: IpcContext) => {
       const message = error instanceof Error ? error.message : "Unknown error";
       return { success: false, message };
     }
+  });
+
+  // Device Configuration Handlers
+  ipcMain.handle(IPC_CHANNELS.DEVICE_GET_CONFIG, (_event, deviceId: string) => {
+    return sqliteGet(
+      ctx.sqlite,
+      "SELECT * FROM device_configs WHERE device_id = ?",
+      [deviceId]
+    );
+  });
+
+  ipcMain.handle(IPC_CHANNELS.DEVICE_GET_ALL_CONFIGS, () => {
+    return sqliteAll(ctx.sqlite, "SELECT * FROM device_configs ORDER BY updated_at DESC");
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.DEVICE_SET_CONFIG,
+    async (
+      _event,
+      payload: {
+        deviceId: string;
+        deviceName?: string;
+        deviceModel: string;
+        baudRate: number;
+        features?: string;
+      }
+    ) => {
+      try {
+        const { deviceId, deviceName, deviceModel, baudRate, features } = payload;
+        
+        ctx.emitLog(`[CONFIG] 🔧 เริ่มบันทึกการตั้งค่า Device: ${deviceId}`, 'info');
+        ctx.emitLog(`[CONFIG] 📋 Model: ${deviceModel}, Baud Rate: ${baudRate}`, 'info');
+        
+        // Check if config exists
+        const existing = sqliteGet(
+          ctx.sqlite,
+          "SELECT id FROM device_configs WHERE device_id = ?",
+          [deviceId]
+        );
+
+        if (existing) {
+          // Update existing config
+          sqliteRun(
+            ctx.sqlite,
+            `UPDATE device_configs 
+             SET device_name = ?, device_model = ?, baud_rate = ?, features = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE device_id = ?`,
+            [deviceName || null, deviceModel, baudRate, features || null, deviceId]
+          );
+          ctx.emitLog(`[CONFIG] 💾 อัพเดทการตั้งค่าในฐานข้อมูลสำเร็จ`, 'info');
+        } else {
+          // Insert new config
+          sqliteRun(
+            ctx.sqlite,
+            `INSERT INTO device_configs (device_id, device_name, device_model, baud_rate, features)
+             VALUES (?, ?, ?, ?, ?)`,
+            [deviceId, deviceName || null, deviceModel, baudRate, features || null]
+          );
+          ctx.emitLog(`[CONFIG] 💾 บันทึกการตั้งค่าในฐานข้อมูลสำเร็จ`, 'info');
+        }
+
+        // ส่งคำสั่ง Config ไปยัง ESP32 Center ผ่าน Serial
+        const command = `DEVICE_CONFIG:${deviceId}:${deviceModel}:${baudRate}`;
+        
+        // ตรวจสอบว่า Serial Port เชื่อมต่ออยู่หรือไม่
+        const serialStatus = ctx.getSerialStatus();
+        ctx.emitLog(`[CONFIG] 🔌 ตรวจสอบสถานะ Serial Port...`, 'info');
+        ctx.emitLog(`[CONFIG] Serial Port: ${serialStatus.portName}, Connected: ${serialStatus.connected}`, 'info');
+        
+        if (!serialStatus.connected) {
+          ctx.emitLog(`[CONFIG] ❌ Serial Port ไม่ได้เชื่อมต่อ! กรุณาเชื่อมต่อ Serial Port ในหน้า Settings`, 'error');
+          return { ok: true, warning: "Config saved to database but not sent to device (Serial Port disconnected)" };
+        }
+        
+        ctx.emitLog(`[CONFIG] 📤 กำลังส่งคำสั่งไปยัง ESP32 Center...`, 'info');
+        ctx.emitLog(`[CONFIG] Command: ${command}`, 'info');
+        
+        const sendResult = await ctx.sendSerialCommand(command);
+        
+        if (sendResult) {
+          ctx.emitLog(`[CONFIG] ✅ ส่งคำสั่งสำเร็จ! Device ${deviceId} จะใช้ Model: ${deviceModel} @ ${baudRate} baud`, 'info');
+          return { ok: true, message: `Config sent to ${deviceId}` };
+        } else {
+          ctx.emitLog(`[CONFIG] ❌ ส่งคำสั่งไม่สำเร็จ! กรุณาตรวจสอบการเชื่อมต่อ Serial Port`, 'error');
+          return { ok: false, error: "Failed to send serial command" };
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown error";
+        ctx.emitLog(`[CONFIG] ❌ เกิดข้อผิดพลาด: ${message}`, 'error');
+        return { ok: false, error: message };
+      }
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.DEVICE_DELETE_CONFIG, (_event, deviceId: string) => {
+    sqliteRun(ctx.sqlite, "DELETE FROM device_configs WHERE device_id = ?", [deviceId]);
+    return { ok: true };
   });
 
   ipcMain.handle(IPC_CHANNELS.SESSION_GET_ACTIVE, () => {

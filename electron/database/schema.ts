@@ -78,5 +78,17 @@ export const sqliteSchemaStatements = [
     FOREIGN KEY (session_id) REFERENCES active_sessions(id)
   );`,
   `CREATE INDEX IF NOT EXISTS idx_sync_timestamp ON sync_history (sync_timestamp);`,
-  `CREATE INDEX IF NOT EXISTS idx_sync_status ON sync_history (sync_status);`
+  `CREATE INDEX IF NOT EXISTS idx_sync_status ON sync_history (sync_status);`,
+  `CREATE TABLE IF NOT EXISTS device_configs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT UNIQUE NOT NULL,
+    device_name TEXT,
+    device_model TEXT NOT NULL,
+    baud_rate INTEGER NOT NULL,
+    features TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_device_configs_device_id ON device_configs (device_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_device_configs_model ON device_configs (device_model);`
 ];
